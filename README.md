@@ -10,19 +10,44 @@ there are lots of hikes still missing.
 
 I often get asked:
 
-> Remember that hike we did about a year and a half ago that was about 11 miles and went by that interesting rock? Could you send me the track so I can do it again?
+> Remember that hike we did about a year and a half ago that was about 11 miles and went by that interesting rock?
+>  Could you send me the track so I can do it again?
+
 Or more commonly:
 
 > Can you recommend a hike at El Corte De Madera Creek that is about 11 miles, but no more than 2000' of elevation?
 In the past, I'd manually peruse saved tracks, not helpfully named by date, and try to find one. This is an attempt to answer those questions more easily.
 
-To make this easier, I had Gemini write me some command line utlilties to
+To make this easier, I had Gemini write some command line utlilties to
 process my hiking tracks, with the goal of displaying them in a useful
-way on Google "MyMaps". Here is a sample [map](https://www.google.com/maps/d/viewer?mid=10oDoflhGh2scxRTjDVw0n6kxJPWjMM4) as an illustration.
+way on Google "MyMaps".
+ Here is a sample [map](https://www.google.com/maps/d/viewer?mid=10oDoflhGh2scxRTjDVw0n6kxJPWjMM4) as an illustration.
 
 I am making the source code available mostly for my future self.  I don't intend to ever edit the code
-by hand; I want a new or modified feature, or have a use case that exposes a bug, I'll supply the existing
+by hand; If I want a new or modified feature, or have a use case that exposes a bug, I'll supply the existing
 code as "context" and have an "AI" make the changes for me.
 
 ## Utilities
+### examine-osf 
+Examines the "osf" backup files produced by the OSMAND app, summarizing their content.
+### extract-gpx 
+Recursively examines "gpx" files that meet specific criterion, and combines them into a single GPX file.
+Typically used for finding all hikes starting at a particular trailhead, or passing by a landmark.  The hikes
+are sorted by distance with an overview provided.
+### gpx2kml 
+Google Mymaps native format is "KML", although OSMAND (and all of my other navigation programs) prefer GPX.
+This utility combines one or more GPX files, generated with `extract-gpx`, into a KML file suitable for uploading directly to MyMaps.
+### kmledit
+Once a kml file is uploaded to MyMaps (or downloaded from it), `kmledit` allows selected tracks to be deleted from or added to the kml file, with all of the track statistics recomputed properly.  This is useful to add a new track to an existing "mymap" KML file without recreating it from scratch, or removing a track from the MyMaps KML file that snuck into the map in error (e.g. a bike ride by a landmark when only hikes are desired).
 ## Workflow
+1)  Use `examine-osf` to examine the "osf" backup files from OSMAND.  As they are zip files containing tracks, all
+of the relevant "osf" files should be unzipped into a common directory
+2)  With a browser open to Google maps, locate a starting point or landmark of interest: alt-clicking on a specific
+point will display the "longitude, latitude" of the location.
+3) invoke `extract-gpx "longitude, latitude"` to consolidate all of the appropriate tracks into a combined "GPX"
+   file.
+4) optionally invoke `extract-gpx "new-lon, new-lat"` to generate additional gpx files to be displayed on the same map.
+I generate a separate consolidated "gpx" file for all trailheads of a given park, then:
+5) convert the consolidated "gpx" file (or files) into a "kml" file.
+6) Upload the resultant "kml" file to Google Mymaps.
+7) Update the "kml" file after a new track is completed using  `kmledit'
