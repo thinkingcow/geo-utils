@@ -502,7 +502,7 @@ func main() {
 	flag.Var(&excludes, "exclude", "Exclude tracks passing near 'lat lon [radius_mi]' (default radius 0.1mi; repeatable)")
 
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Search all GPX files with tracks passing a location")
+		fmt.Fprintln(os.Stderr, "Find, summarize, and combine  all GPX files with tracks passing specified location")
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] latitude longitude\n\nOptions:\n", os.Args[0])
 		flag.PrintDefaults()
 	}

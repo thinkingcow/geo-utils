@@ -25,6 +25,7 @@ func main() {
 	verbose := flag.Bool("v", false, "Print the start time of every GPX track found")
 	pattern := flag.String("pattern", "", "Glob pattern that must match a track name (non-matching tracks are ignored)")
 	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Summarize contents of OSMAND backup files")
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] <file1.osf> [file2.osf ...]\n\n", filepath.Base(os.Args[0]))
 		fmt.Fprintln(os.Stderr, "Examines OsmAnd .osf backup/package files and displays the starting date and time")
 		fmt.Fprintln(os.Stderr, "of the earliest and latest GPX tracks contained in each file.")

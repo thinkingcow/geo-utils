@@ -947,6 +947,7 @@ func main() {
 	flag.Var(&deletePrefixes, "delete", "Delete track whose name starts with this prefix (repeatable)")
 
 	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Add or Delete tracks in a KML file")
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] [input.kml]\n\nOptions:\n", os.Args[0])
 		flag.PrintDefaults()
 	}

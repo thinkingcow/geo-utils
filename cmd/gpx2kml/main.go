@@ -98,6 +98,7 @@ func main() {
 	lineWidth := flag.Float64("width", 1.0, "Track line width in pixels")
 	minLengthMiles := flag.Float64("min-length", 0.4, "Minimum track length in miles to include in output")
 	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Convert GPX files to a multi-layer KML file")
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] <file1.gpx> [file2.gpx ...]\n\nOptions:\n", filepath.Base(os.Args[0]))
 		flag.PrintDefaults()
 	}
