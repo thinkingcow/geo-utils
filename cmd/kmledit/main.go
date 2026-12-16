@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"geo-utils/internal"
+	"github.com/thinkingcow/geo-utils/internal"
 )
 
 const kmleditStoppedThresholdMPS = 0.5 / 3.6

@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode"
 
-	"geo-utils/internal"
+	"github.com/thinkingcow/geo-utils/internal"
 )
 
 const (

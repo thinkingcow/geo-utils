@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"geo-utils/internal"
+	"github.com/thinkingcow/geo-utils/internal"
 )
 
 // KML XML structures

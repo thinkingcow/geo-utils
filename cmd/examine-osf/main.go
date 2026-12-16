@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"geo-utils/internal"
+	"github.com/thinkingcow/geo-utils/internal"
 )
 
 type trackStart struct {
