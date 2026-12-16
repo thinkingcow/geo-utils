@@ -16,7 +16,9 @@ I often get asked:
 Or more commonly:
 
 > Can you recommend a hike at El Corte De Madera Creek that is about 11 miles, but no more than 2000' of elevation?
-In the past, I'd manually peruse saved tracks, not helpfully named by date, and try to find one. This is an attempt to answer those questions more easily.
+In the past, I'd manually peruse saved tracks, not helpfully named by date, and try to find one.
+
+ This is an attempt to answer those questions more easily.
 
 To make this easier, I had Gemini write some command line utlilties to
 process my hiking tracks, with the goal of displaying them in a useful
@@ -33,7 +35,9 @@ Examines the "osf" backup files produced by the OSMAND app, summarizing their co
 ### extract-gpx 
 Recursively examines "gpx" files that meet specific criterion, and combines them into a single GPX file.
 Typically used for finding all hikes starting at a particular trailhead, or passing by a landmark.  The hikes
-are sorted by distance with an overview provided.
+are sorted by distance with an overview provided.  This has lots of ways of choosing tracks to group together, and
+can simplify the tracks to reduce their size.  Useful (to me) statistics are computed for
+each track and included in the track description. This is the workhorse of these utilities.
 ### gpx2kml 
 Google Mymaps native format is "KML", although OSMAND (and all of my other navigation programs) prefer GPX.
 This utility combines one or more GPX files, generated with `extract-gpx`, into a KML file suitable for uploading directly to MyMaps.
@@ -50,4 +54,5 @@ point will display the "longitude, latitude" of the location.
 I generate a separate consolidated "gpx" file for all trailheads of a given park, then:
 5) convert the consolidated "gpx" file (or files) into a "kml" file.
 6) Upload the resultant "kml" file to Google Mymaps.
-7) Update the "kml" file after a new track is completed using  `kmledit'
+7) Download a "KML file from an existing MyMap, Update the "kml" file with a new track `kmledit', then
+   reupload it. [Note it should probably work on a single layer, and not the entire map].
