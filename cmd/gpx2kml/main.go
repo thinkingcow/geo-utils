@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thinkingcow/geo-utils/internal"
 )
@@ -20,9 +21,10 @@ type KML struct {
 }
 
 type KMLDocument struct {
-	Name    string      `xml:"name"`
-	Styles  []KMLStyle  `xml:"Style"`
-	Folders []KMLFolder `xml:"Folder"`
+	Name        string      `xml:"name"`
+	Description string      `xml:"description,omitempty"`
+	Styles      []KMLStyle  `xml:"Style"`
+	Folders     []KMLFolder `xml:"Folder"`
 }
 
 type KMLStyle struct {
@@ -91,12 +93,16 @@ var primaryColors = []layerColor{
 	{Name: "White", KML: "ffffffff"},
 }
 
-const whiteMarkerIconURL = "https://www.gstatic.com/mapspro/images/stock/503-wht-blank_maps.png"
+const (
+	whiteMarkerIconURL       = "https://www.gstatic.com/mapspro/images/stock/503-wht-blank_maps.png"
+	stoppedSpeedThresholdMPS = 0.5
+)
 
 func main() {
 	outputPath := flag.String("o", "output.kml", "Output KML file path")
 	lineWidth := flag.Float64("width", 1.0, "Track line width in pixels")
 	minLengthMiles := flag.Float64("min-length", 0.4, "Minimum track length in miles to include in output")
+	verbose := flag.Bool("verbose", false, "Print summary statistics to stdout")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Convert GPX files to a multi-layer KML file")
 		fmt.Fprintf(os.Stderr, "Usage: %s [options] <file1.gpx> [file2.gpx ...]\n\nOptions:\n", filepath.Base(os.Args[0]))
@@ -126,6 +132,19 @@ func main() {
 	doc := KMLDocument{
 		Name: "GPX Tracks",
 	}
+
+	var (
+		totalTracks      int
+		totalMiles       float64
+		totalGainFt      float64
+		totalLossFt      float64
+		totalMovingSec   float64
+		movingTrackCount int
+		minTrackMiles    float64
+		maxTrackMiles    float64
+		earliestStart    time.Time
+		latestStart      time.Time
+	)
 
 	for i, gpxPath := range inputFiles {
 		gpxData, err := internal.ParseGPXFile(gpxPath)
@@ -175,16 +194,65 @@ func main() {
 
 		// Add tracks meeting the minimum length after waypoints as line-only Placemarks (no start/end markers).
 		for trkIdx, trk := range gpxData.Tracks {
-			if trk.LengthMiles() < *minLengthMiles {
+			lengthMiles := trk.LengthMiles()
+			if lengthMiles < *minLengthMiles {
 				continue
 			}
 			pm, ok := trackToPlacemark(trk, trkIdx, "#"+styleID)
-			if ok {
-				folder.Placemarks = append(folder.Placemarks, pm)
+			if !ok {
+				continue
+			}
+			folder.Placemarks = append(folder.Placemarks, pm)
+
+			if totalTracks == 0 || lengthMiles < minTrackMiles {
+				minTrackMiles = lengthMiles
+			}
+			if totalTracks == 0 || lengthMiles > maxTrackMiles {
+				maxTrackMiles = lengthMiles
+			}
+
+			totalTracks++
+			totalMiles += lengthMiles
+
+			ud := trk.UphillDownhill(true)
+			totalGainFt += ud.Uphill / internal.MetersPerFoot
+			totalLossFt += ud.Downhill / internal.MetersPerFoot
+
+			md := trk.MovingData(stoppedSpeedThresholdMPS)
+			if md.MovingTime > 0 {
+				totalMovingSec += md.MovingTime
+				movingTrackCount++
+			}
+
+			tb := trk.TimeBounds()
+			if !tb.StartTime.IsZero() {
+				if earliestStart.IsZero() || tb.StartTime.Before(earliestStart) {
+					earliestStart = tb.StartTime
+				}
+				if latestStart.IsZero() || tb.StartTime.After(latestStart) {
+					latestStart = tb.StartTime
+				}
 			}
 		}
 
 		doc.Folders = append(doc.Folders, folder)
+	}
+
+	doc.Description = formatDocumentDescription(
+		totalTracks,
+		earliestStart,
+		latestStart,
+		totalMiles,
+		minTrackMiles,
+		maxTrackMiles,
+		totalGainFt,
+		totalLossFt,
+		totalMovingSec,
+		movingTrackCount,
+	)
+
+	if *verbose {
+		fmt.Println(doc.Description)
 	}
 
 	kmlOut := KML{
@@ -207,6 +275,67 @@ func main() {
 	}
 
 	fmt.Printf("Wrote %d layer(s) to %s\n", len(doc.Folders), *outputPath)
+}
+
+func formatDocumentDescription(
+	trackCount int,
+	earliestStart, latestStart time.Time,
+	totalMiles, minTrackMiles, maxTrackMiles float64,
+	totalGainFt, totalLossFt, totalMovingSec float64,
+	movingTrackCount int,
+) string {
+	dateRange := "N/A"
+	if !earliestStart.IsZero() && !latestStart.IsZero() {
+		dateRange = fmt.Sprintf("%s - %s", earliestStart.Format("02Jan06"), latestStart.Format("02Jan06"))
+	}
+
+	shortestStr := "N/A"
+	longestStr := "N/A"
+	meanDistStr := "N/A"
+	if trackCount > 0 {
+		shortestStr = fmt.Sprintf("%.1f mi", minTrackMiles)
+		longestStr = fmt.Sprintf("%.1f mi", maxTrackMiles)
+		meanDistStr = fmt.Sprintf("%.1f mi", totalMiles/float64(trackCount))
+	}
+
+	avgMovingTimeStr := "N/A"
+	if movingTrackCount > 0 {
+		avgMovingSec := totalMovingSec / float64(movingTrackCount)
+		avgMovingTime := (time.Duration(avgMovingSec * float64(time.Second))).Round(time.Minute)
+		hours := avgMovingTime / time.Hour
+		minutes := (avgMovingTime % time.Hour) / time.Minute
+		avgMovingTimeStr = fmt.Sprintf("%dh %dm", hours, minutes)
+	}
+
+	avgHillinessStr := "N/A"
+	if totalMiles > 0 {
+		avgHillinessStr = fmt.Sprintf("%.0f ft/mi", totalGainFt/totalMiles)
+	}
+
+	return fmt.Sprintf(
+		"Date Range: %s\n"+
+			"Tracks: %d\n"+
+			"  Shortest: %s\n"+
+			"  Longest: %s\n"+
+			"Totals:\n"+
+			"  Distance: %.1f mi\n"+
+			"  Elevation Gain: %.0f ft\n"+
+			"  Elevation Loss: %.0f ft\n"+
+			"Averages:\n"+
+			"  Distance: %s\n"+
+			"  Moving Time: %s\n"+
+			"  Hilliness: %s",
+		dateRange,
+		trackCount,
+		shortestStr,
+		longestStr,
+		totalMiles,
+		totalGainFt,
+		totalLossFt,
+		meanDistStr,
+		avgMovingTimeStr,
+		avgHillinessStr,
+	)
 }
 
 func layerName(path string, gpx *internal.GPXFile) string {
