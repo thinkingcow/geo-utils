@@ -53,11 +53,12 @@ point will display the "longitude, latitude" of the location.
 4) optionally invoke `extract-gpx "new-lon, new-lat"` to generate additional gpx files to be displayed on the same map.
 I generate a separate consolidated "gpx" file for all trailheads of a given park, then:
 5) Convert the consolidated "gpx" file (or files) into a "kml" file using `gpx2kml`.
-6) Upload the resultant "output.kml" file to Google Mymaps.
+6) Upload the resultant "output.kml" file to Google Mymaps.  Since MyMaps
+   ignores the embedded Document description, the "-verbose"
+   option will emit statistics suitable for pasting into
+   the map description.
 7) Download a "KML file from an existing MyMap, typically just the map layer that needs updating, 
    Update the downloaded layer "kml" file with a new track using `kmledit', then
    replace the exising MyMaps layer with the new one.
 ## TODO
 * Augment `extract-gpx` to sort the tracks other than by distance.
-* Augment `gpx2kml` and/or `kmledit` to compute a statistical summary of all the tracks on a MyMap
-  map suitable for inclusion in the map description.
