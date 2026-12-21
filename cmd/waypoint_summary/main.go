@@ -1,595 +1,600 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"encoding/xml"
-	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
+	"log"
+	"net/http"
+	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
+	"time"
 )
 
-const kmlNamespace = "http://www.opengis.net/kml/2.2"
-
-type Point struct {
-	XMLName     xml.Name `xml:"Point"`
-	Coordinates string   `xml:"coordinates"`
+// MapEntry represents one entry from the input JSON file.
+// Name and Description are optional.
+type MapEntry struct {
+	URL         string `json:"url"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
 }
 
-type Icon struct {
-	Href string `xml:"href,omitempty"`
+// --- Input KML structures ---
+
+type inKML struct {
+	XMLName  xml.Name   `xml:"kml"`
+	Document inDocument `xml:"Document"`
 }
 
-type IconStyle struct {
-	Color string `xml:"color,omitempty"`
-	Scale string `xml:"scale,omitempty"`
-	Icon  *Icon  `xml:"Icon,omitempty"`
+type inDocument struct {
+	Name       string        `xml:"name"`
+	Styles     []inStyle     `xml:"Style"`
+	StyleMaps  []inStyleMap  `xml:"StyleMap"`
+	Folders    []inFolder    `xml:"Folder"`
+	Placemarks []inPlacemark `xml:"Placemark"`
 }
 
-type OutputStyle struct {
-	XMLName   xml.Name   `xml:"Style"`
-	ID        string     `xml:"id,attr"`
-	IconStyle *IconStyle `xml:"IconStyle,omitempty"`
+type inFolder struct {
+	Name       string        `xml:"name"`
+	Folders    []inFolder    `xml:"Folder"`
+	Placemarks []inPlacemark `xml:"Placemark"`
 }
 
-type OutputPlacemark struct {
-	XMLName     xml.Name `xml:"Placemark"`
-	Name        string   `xml:"name"`
-	Description string   `xml:"description,omitempty"`
-	StyleURL    string   `xml:"styleUrl,omitempty"`
-	Point       *Point   `xml:"Point"`
+type inPlacemark struct {
+	Name          string           `xml:"name"`
+	Description   string           `xml:"description"`
+	StyleURL      string           `xml:"styleUrl"`
+	Style         *inStyle         `xml:"Style"`
+	Point         *inPoint         `xml:"Point"`
+	MultiGeometry *inMultiGeometry `xml:"MultiGeometry"`
 }
 
-type OutputDocument struct {
-	XMLName    xml.Name          `xml:"Document"`
-	Name       string            `xml:"name"`
-	Styles     []OutputStyle     `xml:"Style"`
-	Placemarks []OutputPlacemark `xml:"Placemark"`
+type inMultiGeometry struct {
+	Points []inPoint `xml:"Point"`
 }
 
-type OutputKML struct {
-	XMLName  xml.Name       `xml:"kml"`
-	Xmlns    string         `xml:"xmlns,attr"`
-	Document OutputDocument `xml:"Document"`
+type inPoint struct {
+	Coordinates string `xml:"coordinates"`
 }
 
-type rawStyle struct {
-	Color string
-	Scale string
-	Href  string
+type inStyle struct {
+	ID           string          `xml:"id,attr"`
+	IconStyle    *inIconStyle    `xml:"IconStyle"`
+	LabelStyle   *inLabelStyle   `xml:"LabelStyle"`
+	BalloonStyle *inBalloonStyle `xml:"BalloonStyle"`
 }
 
-type stylePair struct {
-	normal    string
-	highlight string
+type inIconStyle struct {
+	Color     string     `xml:"color"`
+	ColorMode string     `xml:"colorMode"`
+	Scale     string     `xml:"scale"`
+	Heading   string     `xml:"heading"`
+	Icon      *inIcon    `xml:"Icon"`
+	HotSpot   *inHotSpot `xml:"hotSpot"`
 }
 
-type parsedPlacemark struct {
-	Name        string
-	Description string
-	StyleURL    string
-	InlineStyle *rawStyle
-	Coordinates string
+type inIcon struct {
+	Href string `xml:"href"`
 }
 
-type styleRegistry struct {
-	styles    map[string]rawStyle
-	styleMaps map[string]stylePair
+type inHotSpot struct {
+	X      string `xml:"x,attr"`
+	Y      string `xml:"y,attr"`
+	XUnits string `xml:"xunits,attr"`
+	YUnits string `xml:"yunits,attr"`
 }
 
-func newStyleRegistry() *styleRegistry {
-	return &styleRegistry{
-		styles:    make(map[string]rawStyle),
-		styleMaps: make(map[string]stylePair),
-	}
+type inLabelStyle struct {
+	Color     string `xml:"color"`
+	ColorMode string `xml:"colorMode"`
+	Scale     string `xml:"scale"`
 }
+
+type inBalloonStyle struct {
+	BgColor   string `xml:"bgColor"`
+	TextColor string `xml:"textColor"`
+	Text      string `xml:"text"`
+}
+
+type inStyleMap struct {
+	ID    string   `xml:"id,attr"`
+	Pairs []inPair `xml:"Pair"`
+}
+
+type inPair struct {
+	Key      string `xml:"key"`
+	StyleURL string `xml:"styleUrl"`
+}
+
+// --- Output KML structures ---
+
+type cdata struct {
+	Value string `xml:",cdata"`
+}
+
+type outKML struct {
+	XMLName  xml.Name    `xml:"kml"`
+	Xmlns    string      `xml:"xmlns,attr"`
+	Document outDocument `xml:"Document"`
+}
+
+// All placemarks sit directly inside Document (no Folder elements) so every
+// waypoint imports into a single layer.
+type outDocument struct {
+	Name       string         `xml:"name"`
+	Styles     []outStyle     `xml:"Style"`
+	StyleMaps  []outStyleMap  `xml:"StyleMap"`
+	Placemarks []outPlacemark `xml:"Placemark"`
+}
+
+type outPlacemark struct {
+	Name        string    `xml:"name,omitempty"`
+	Description *cdata    `xml:"description,omitempty"`
+	StyleURL    string    `xml:"styleUrl,omitempty"`
+	Style       *outStyle `xml:"Style,omitempty"`
+	Point       *outPoint `xml:"Point"`
+}
+
+type outPoint struct {
+	Coordinates string `xml:"coordinates"`
+}
+
+type outStyle struct {
+	ID           string           `xml:"id,attr,omitempty"`
+	IconStyle    *outIconStyle    `xml:"IconStyle,omitempty"`
+	LabelStyle   *outLabelStyle   `xml:"LabelStyle,omitempty"`
+	BalloonStyle *outBalloonStyle `xml:"BalloonStyle,omitempty"`
+}
+
+type outIconStyle struct {
+	Color     string      `xml:"color,omitempty"`
+	ColorMode string      `xml:"colorMode,omitempty"`
+	Scale     string      `xml:"scale,omitempty"`
+	Heading   string      `xml:"heading,omitempty"`
+	Icon      *outIcon    `xml:"Icon,omitempty"`
+	HotSpot   *outHotSpot `xml:"hotSpot,omitempty"`
+}
+
+type outIcon struct {
+	Href string `xml:"href"`
+}
+
+type outHotSpot struct {
+	X      string `xml:"x,attr,omitempty"`
+	Y      string `xml:"y,attr,omitempty"`
+	XUnits string `xml:"xunits,attr,omitempty"`
+	YUnits string `xml:"yunits,attr,omitempty"`
+}
+
+type outLabelStyle struct {
+	Color     string `xml:"color,omitempty"`
+	ColorMode string `xml:"colorMode,omitempty"`
+	Scale     string `xml:"scale,omitempty"`
+}
+
+type outBalloonStyle struct {
+	BgColor   string `xml:"bgColor,omitempty"`
+	TextColor string `xml:"textColor,omitempty"`
+	Text      string `xml:"text,omitempty"`
+}
+
+type outStyleMap struct {
+	ID    string    `xml:"id,attr"`
+	Pairs []outPair `xml:"Pair"`
+}
+
+type outPair struct {
+	Key      string `xml:"key"`
+	StyleURL string `xml:"styleUrl"`
+}
+
+const defaultLinkTemplate = "https://www.google.com/maps/d/viewer?mid=<mid>"
 
 func main() {
-	outputPath := flag.String("o", "", "output KML file path (default: waypoints{-nn}.kml")
-	docName := flag.String("name", "Merged Waypoints", "name for the output KML Document")
-	sep := flag.String("sep", " - ", "separator between Document name and Placemark name")
-
-	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Create a kml file from the placemarks of input kml files")
-		fmt.Fprintf(os.Stderr, "Usage: %s [-o output.kml] [-name \"Merged Waypoints\"] [-sep \" - \"] <file1.kml> [file2.kml...]\n", os.Args[0])
-		flag.PrintDefaults()
-	}
+	inPath := flag.String("in", "", "Path to input JSON file containing Google My Maps URLs (can also be passed as the first positional argument)")
+	outPath := flag.String("out", "combined.kml", "Path to output KML file")
+	timeout := flag.Duration("timeout", 30*time.Second, "HTTP request timeout per map")
+	docName := flag.String("name", "Combined Google My Maps Placemarks", "Name for the output KML Document")
+	sep := flag.String("sep", " - ", "Separator between document name and placemark name")
+	linkTmpl := flag.String("link-template", defaultLinkTemplate, "URL template for the link appended to each placemark description (<mid> is replaced with the map's mid parameter)")
 	flag.Parse()
 
-	files := flag.Args()
-	if len(files) == 0 {
-		flag.Usage();
+	inputFile := strings.TrimSpace(*inPath)
+	if inputFile == "" && flag.NArg() > 0 {
+		inputFile = flag.Arg(0)
+	}
+	if inputFile == "" {
+		fmt.Fprintf(os.Stderr, "Usage: %s [-in input.json] [-out combined.kml] [-timeout 30s] [-name \"Layer Name\"] [-sep \" - \"] [-link-template %q] [input.json]\n", os.Args[0], defaultLinkTemplate)
+		flag.PrintDefaults()
 		os.Exit(2)
 	}
 
-	destPath := *outputPath
-	if destPath == "" {
-		var err error
-		destPath, err = resolveDefaultOutputPath()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error resolving default output filename: %v\n", err)
-			os.Exit(1)
-		}
+	if !strings.Contains(*linkTmpl, "<mid>") {
+		log.Printf("WARNING: -link-template %q does not contain \"<mid>\"", *linkTmpl)
 	}
 
-	var merged []OutputPlacemark
-	styleOrder := make([]string, 0)
-	styleDefs := make(map[string]rawStyle)
-	styleKeyToID := make(map[string]string)
-
-	for _, path := range files {
-		pms, err := extractPointPlacemarks(path, *sep, &styleOrder, styleDefs, styleKeyToID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error processing %s: %v\n", path, err)
-			os.Exit(1)
-		}
-		merged = append(merged, pms...)
+	entries, err := loadEntries(inputFile)
+	if err != nil {
+		log.Fatalf("failed to load %s: %v", inputFile, err)
 	}
 
-	outStyles := make([]OutputStyle, 0, len(styleOrder))
-	for _, id := range styleOrder {
-		st := styleDefs[id]
-		outSt := OutputStyle{
-			ID: id,
-			IconStyle: &IconStyle{
-				Color: st.Color,
-				Scale: st.Scale,
-			},
-		}
-		if st.Href != "" {
-			outSt.IconStyle.Icon = &Icon{Href: st.Href}
-		}
-		outStyles = append(outStyles, outSt)
-	}
+	client := &http.Client{Timeout: *timeout}
 
-	out := OutputKML{
-		Xmlns: kmlNamespace,
-		Document: OutputDocument{
-			Name:       *docName,
-			Styles:     outStyles,
-			Placemarks: merged,
+	out := outKML{
+		Xmlns: "http://www.opengis.net/kml/2.2",
+		Document: outDocument{
+			Name: *docName,
 		},
 	}
 
-	var f *os.File
-	var err error
-	if *outputPath != "" {
-		f, err = os.Create(destPath)
-	} else {
-		f, err = os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error creating output file %s: %v\n", destPath, err)
-		os.Exit(1)
-	}
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			fmt.Fprintf(os.Stderr, "error closing output file: %v\n", cerr)
-		}
-	}()
+	downloadedMaps := 0
 
-	if _, err := io.WriteString(f, xml.Header); err != nil {
-		fmt.Fprintf(os.Stderr, "error writing XML header: %v\n", err)
-		os.Exit(1)
-	}
-
-	enc := xml.NewEncoder(f)
-	enc.Indent("", "  ")
-	if err := enc.Encode(out); err != nil {
-		fmt.Fprintf(os.Stderr, "error encoding KML: %v\n", err)
-		os.Exit(1)
-	}
-	if err := enc.Flush(); err != nil {
-		fmt.Fprintf(os.Stderr, "error flushing KML: %v\n", err)
-		os.Exit(1)
-	}
-	_, _ = io.WriteString(f, "\n")
-
-	fmt.Fprintf(os.Stderr, "Wrote %d point placemarks (%d styles) to %s\n", len(merged), len(outStyles), destPath)
-}
-
-func resolveDefaultOutputPath() (string, error) {
-	const base = "waypoints.kml"
-	exists, err := fileExists(base)
-	if err != nil {
-		return "", err
-	}
-	if !exists {
-		return base, nil
-	}
-
-	for i := 1; i <= 99; i++ {
-		candidate := fmt.Sprintf("waypoints-%02d.kml", i)
-		exists, err := fileExists(candidate)
-		if err != nil {
-			return "", err
-		}
-		if !exists {
-			return candidate, nil
-		}
-	}
-
-	return "", errors.New("all default output names from waypoint-01.kml to waypoint-99.kml already exist")
-}
-
-func fileExists(path string) (bool, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, err
-}
-
-func extractPointPlacemarks(
-	path, sep string,
-	styleOrder *[]string,
-	styleDefs map[string]rawStyle,
-	styleKeyToID map[string]string,
-) ([]OutputPlacemark, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	dec := xml.NewDecoder(f)
-	fallbackPrefix := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-
-	reg := newStyleRegistry()
-	var docName string
-	var docNameCaptured bool
-	var rawPlacemarks []parsedPlacemark
-
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		start, ok := tok.(xml.StartElement)
-		if !ok {
+	for i, entry := range entries {
+		if strings.TrimSpace(entry.URL) == "" {
 			continue
 		}
 
-		switch start.Name.Local {
-		case "Document":
-			if !docNameCaptured {
-				docNameCaptured = true
-			}
-		case "name":
-			if docNameCaptured && docName == "" && len(rawPlacemarks) == 0 {
-				var text string
-				if err := dec.DecodeElement(&text, &start); err == nil {
-					docName = strings.TrimSpace(text)
+		mid, err := extractMID(entry.URL)
+		if err != nil {
+			log.Printf("[%d/%d] skipping %q: %v", i+1, len(entries), entry.URL, err)
+			continue
+		}
+		kmlURL := buildKMLExportURL(mid)
+		mapLinkURL := buildMapLinkURL(*linkTmpl, mid)
+
+		label := entry.Name
+		if label == "" {
+			label = entry.URL
+		}
+		log.Printf("[%d/%d] downloading %q ...", i+1, len(entries), label)
+
+		data, err := fetchKML(client, kmlURL)
+		if err != nil {
+			log.Printf("  ERROR downloading %q (%s): %v", label, kmlURL, err)
+			continue
+		}
+
+		var doc inKML
+		if err := xml.Unmarshal(data, &doc); err != nil {
+			log.Printf("  ERROR parsing KML for %q: %v", label, err)
+			continue
+		}
+
+		// Fall back to the downloaded KML document title if the JSON entry omits "name".
+		if strings.TrimSpace(entry.Name) == "" {
+			entry.Name = strings.TrimSpace(doc.Document.Name)
+		}
+
+		prefix := fmt.Sprintf("m%d_", i)
+		styles, styleMaps, placemarks := processMap(doc.Document, entry.Name, mapLinkURL, prefix, *sep)
+		if len(placemarks) == 0 {
+			log.Printf("  WARNING: %q contained no point placemarks", label)
+			continue
+		}
+
+		out.Document.Styles = append(out.Document.Styles, styles...)
+		out.Document.StyleMaps = append(out.Document.StyleMaps, styleMaps...)
+		out.Document.Placemarks = append(out.Document.Placemarks, placemarks...)
+
+		downloadedMaps++
+		log.Printf("  kept %d placemark(s)", len(placemarks))
+	}
+
+	if downloadedMaps == 0 {
+		log.Fatal("no maps produced any placemarks; output file not written")
+	}
+
+	if err := writeKML(*outPath, out); err != nil {
+		log.Fatalf("failed to write %s: %v", *outPath, err)
+	}
+
+	log.Printf("wrote %d placemark(s) from %d map(s) into a single layer in %s", len(out.Document.Placemarks), downloadedMaps, *outPath)
+}
+
+// loadEntries accepts either:
+//  1. A JSON array of objects containing a "url" field (and optional "name"/"description"), or
+//  2. A JSON array of URL strings.
+func loadEntries(path string) ([]MapEntry, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	var entries []MapEntry
+	if err := json.Unmarshal(raw, &entries); err == nil {
+		return entries, nil
+	}
+
+	var urls []string
+	if err := json.Unmarshal(raw, &urls); err == nil {
+		entries = make([]MapEntry, 0, len(urls))
+		for _, u := range urls {
+			entries = append(entries, MapEntry{URL: u})
+		}
+		return entries, nil
+	}
+
+	return nil, fmt.Errorf("expected a JSON array of objects with a \"url\" key or a JSON array of URL strings")
+}
+
+// extractMID extracts the "mid" query parameter from a Google My Maps
+// viewer/embed/edit URL.
+func extractMID(rawURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", fmt.Errorf("invalid URL %q: %w", rawURL, err)
+	}
+	mid := u.Query().Get("mid")
+	if mid == "" {
+		return "", fmt.Errorf("missing 'mid' query parameter in URL %q", rawURL)
+	}
+	return mid, nil
+}
+
+func buildKMLExportURL(mid string) string {
+	return "https://www.google.com/maps/d/u/0/kml?forcekml=1&mid=" + url.QueryEscape(mid)
+}
+
+func buildMapLinkURL(tmpl, mid string) string {
+	return strings.ReplaceAll(tmpl, "<mid>", url.QueryEscape(mid))
+}
+
+func fetchKML(client *http.Client, kmlURL string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, kmlURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; mymaps-kml-merger/1.0)")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty response body")
+	}
+	if bytes.HasPrefix(bytes.ToLower(trimmed), []byte("<!doctype html")) ||
+		bytes.HasPrefix(bytes.ToLower(trimmed), []byte("<html")) {
+		return nil, fmt.Errorf("received HTML instead of KML (map may require sign-in or is not public)")
+	}
+	return body, nil
+}
+
+// processMap collects all Point placemarks (recursively across folders),
+// strips LineString elements, prefixes each placemark name with the document
+// name using sep, appends the originating map link to each description, and
+// namespaces only the referenced Style and StyleMap IDs so icon colors and
+// symbols never collide across merged maps.
+func processMap(doc inDocument, mapName, mapLinkURL, prefix, sep string) ([]outStyle, []outStyleMap, []outPlacemark) {
+	styleByID := make(map[string]inStyle, len(doc.Styles))
+	for _, s := range doc.Styles {
+		if s.ID != "" {
+			styleByID[s.ID] = s
+		}
+	}
+	styleMapByID := make(map[string]inStyleMap, len(doc.StyleMaps))
+	for _, sm := range doc.StyleMaps {
+		if sm.ID != "" {
+			styleMapByID[sm.ID] = sm
+		}
+	}
+
+	var allPlacemarks []inPlacemark
+	allPlacemarks = append(allPlacemarks, doc.Placemarks...)
+	for _, f := range doc.Folders {
+		collectPlacemarks(f, &allPlacemarks)
+	}
+
+	usedStyleIDs := make(map[string]bool)
+	usedStyleMapIDs := make(map[string]bool)
+
+	var outPlacemarks []outPlacemark
+	for _, pm := range allPlacemarks {
+		points := extractPoints(pm)
+		if len(points) == 0 {
+			// Elide LineString-only (and any other non-Point) placemarks.
+			continue
+		}
+
+		// Record referenced Style or StyleMap and rewrite its ID with the map prefix.
+		newStyleURL := ""
+		if rawRef := strings.TrimSpace(pm.StyleURL); rawRef != "" {
+			if id, ok := strings.CutPrefix(rawRef, "#"); ok {
+				if _, isMap := styleMapByID[id]; isMap {
+					usedStyleMapIDs[id] = true
+					newStyleURL = "#" + prefix + id
+				} else if _, isStyle := styleByID[id]; isStyle {
+					usedStyleIDs[id] = true
+					newStyleURL = "#" + prefix + id
 				}
+			} else {
+				// Keep external style URLs unchanged.
+				newStyleURL = rawRef
 			}
-		case "Style":
-			id := attrValue(start.Attr, "id")
-			st, err := decodeStyle(dec)
-			if err != nil {
-				return nil, err
-			}
-			if id != "" {
-				reg.styles["#"+id] = st
-				reg.styles[id] = st
-			}
-		case "StyleMap":
-			id := attrValue(start.Attr, "id")
-			pair, err := decodeStyleMap(dec)
-			if err != nil {
-				return nil, err
-			}
-			if id != "" {
-				reg.styleMaps["#"+id] = pair
-				reg.styleMaps[id] = pair
-			}
-		case "Placemark":
-			pm, err := decodePlacemark(dec)
-			if err != nil {
-				return nil, err
-			}
-			if strings.TrimSpace(pm.Coordinates) == "" {
+		}
+
+		var inlineStyle *outStyle
+		if pm.Style != nil {
+			converted := convertStyle(*pm.Style, "")
+			inlineStyle = &converted
+		}
+
+		name := formatPlacemarkName(mapName, pm.Name, sep)
+		desc := appendMapLink(pm.Description, mapName, mapLinkURL)
+
+		for _, pt := range points {
+			coords := strings.TrimSpace(pt.Coordinates)
+			if coords == "" {
 				continue
 			}
-			rawPlacemarks = append(rawPlacemarks, pm)
+			outPlacemarks = append(outPlacemarks, outPlacemark{
+				Name:        name,
+				Description: &cdata{Value: escapeCDATA(desc)},
+				StyleURL:    newStyleURL,
+				Style:       inlineStyle,
+				Point:       &outPoint{Coordinates: coords},
+			})
 		}
 	}
 
-	prefix := docName
-	if prefix == "" {
-		prefix = fallbackPrefix
-	}
-
-	results := make([]OutputPlacemark, 0, len(rawPlacemarks))
-	for _, pm := range rawPlacemarks {
-		resolved := reg.resolvePlacemarkStyle(pm)
-		styleURL := ""
-		if resolved != nil {
-			styleID := registerStyle(*resolved, styleOrder, styleDefs, styleKeyToID)
-			styleURL = "#" + styleID
+	// Collect all StyleMaps referenced by kept placemarks, and any Styles they point to.
+	var outStyleMaps []outStyleMap
+	for _, sm := range doc.StyleMaps {
+		if !usedStyleMapIDs[sm.ID] {
+			continue
 		}
-
-		results = append(results, OutputPlacemark{
-			Name:        formatPlacemarkName(prefix, pm.Name, sep),
-			Description: strings.TrimSpace(pm.Description),
-			StyleURL:    styleURL,
-			Point: &Point{
-				Coordinates: strings.TrimSpace(pm.Coordinates),
-			},
+		var pairs []outPair
+		for _, pair := range sm.Pairs {
+			pairURL := strings.TrimSpace(pair.StyleURL)
+			if id, ok := strings.CutPrefix(pairURL, "#"); ok {
+				if _, exists := styleByID[id]; exists {
+					usedStyleIDs[id] = true
+					pairURL = "#" + prefix + id
+				}
+			}
+			pairs = append(pairs, outPair{
+				Key:      pair.Key,
+				StyleURL: pairURL,
+			})
+		}
+		outStyleMaps = append(outStyleMaps, outStyleMap{
+			ID:    prefix + sm.ID,
+			Pairs: pairs,
 		})
 	}
 
-	return results, nil
+	// Emit only Styles that are actually referenced by kept placemarks or StyleMaps.
+	var outStyles []outStyle
+	for _, s := range doc.Styles {
+		if !usedStyleIDs[s.ID] {
+			continue
+		}
+		outStyles = append(outStyles, convertStyle(s, prefix+s.ID))
+	}
+
+	return outStyles, outStyleMaps, outPlacemarks
 }
 
-func registerStyle(
-	st rawStyle,
-	styleOrder *[]string,
-	styleDefs map[string]rawStyle,
-	styleKeyToID map[string]string,
-) string {
-	color := strings.ToLower(strings.TrimSpace(st.Color))
-	scale := strings.TrimSpace(st.Scale)
-	href := strings.TrimSpace(st.Href)
-	key := color + "|" + scale + "|" + href
-
-	if existingID, ok := styleKeyToID[key]; ok {
-		return existingID
+func formatPlacemarkName(docName, pmName, sep string) string {
+	docName = strings.TrimSpace(docName)
+	pmName = strings.TrimSpace(pmName)
+	switch {
+	case docName == "":
+		return pmName
+	case pmName == "":
+		return docName
+	default:
+		return docName + sep + pmName
 	}
-
-	id := fmt.Sprintf("icon-style-%d", len(*styleOrder)+1)
-	*styleOrder = append(*styleOrder, id)
-	styleKeyToID[key] = id
-	styleDefs[id] = rawStyle{
-		Color: color,
-		Scale: scale,
-		Href:  href,
-	}
-	return id
 }
 
-func (r *styleRegistry) resolvePlacemarkStyle(pm parsedPlacemark) *rawStyle {
-	if pm.InlineStyle != nil && (pm.InlineStyle.Color != "" || pm.InlineStyle.Href != "" || pm.InlineStyle.Scale != "") {
-		st := *pm.InlineStyle
-		return &st
+func collectPlacemarks(folder inFolder, dst *[]inPlacemark) {
+	*dst = append(*dst, folder.Placemarks...)
+	for _, sub := range folder.Folders {
+		collectPlacemarks(sub, dst)
 	}
+}
 
-	ref := strings.TrimSpace(pm.StyleURL)
-	if ref == "" {
-		return nil
+// extractPoints returns Point geometries from a placemark, ignoring any
+// LineString elements (both standalone and inside MultiGeometry).
+func extractPoints(pm inPlacemark) []inPoint {
+	if pm.Point != nil {
+		return []inPoint{*pm.Point}
 	}
-
-	if pair, ok := r.styleMaps[ref]; ok {
-		target := strings.TrimSpace(pair.normal)
-		if target == "" {
-			target = strings.TrimSpace(pair.highlight)
-		}
-		if st, ok := r.styles[target]; ok {
-			copySt := st
-			return &copySt
-		}
-		ref = target
-	}
-
-	if st, ok := r.styles[ref]; ok {
-		copySt := st
-		return &copySt
+	if pm.MultiGeometry != nil && len(pm.MultiGeometry.Points) > 0 {
+		return pm.MultiGeometry.Points
 	}
 	return nil
 }
 
-func decodeStyle(dec *xml.Decoder) (rawStyle, error) {
-	var st rawStyle
-	depth := 1
-	inIconStyle := false
-	inIcon := false
-
-	for depth > 0 {
-		tok, err := dec.Token()
-		if err != nil {
-			return st, err
+func convertStyle(s inStyle, newID string) outStyle {
+	res := outStyle{ID: newID}
+	if s.IconStyle != nil {
+		ois := &outIconStyle{
+			Color:     s.IconStyle.Color,
+			ColorMode: s.IconStyle.ColorMode,
+			Scale:     s.IconStyle.Scale,
+			Heading:   s.IconStyle.Heading,
 		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			depth++
-			switch t.Name.Local {
-			case "IconStyle":
-				inIconStyle = true
-			case "Icon":
-				if inIconStyle {
-					inIcon = true
-				}
-			case "color":
-				if inIconStyle && !inIcon {
-					var v string
-					if err := dec.DecodeElement(&v, &t); err != nil {
-						return st, err
-					}
-					st.Color = strings.TrimSpace(v)
-					depth--
-				}
-			case "scale":
-				if inIconStyle && !inIcon {
-					var v string
-					if err := dec.DecodeElement(&v, &t); err != nil {
-						return st, err
-					}
-					st.Scale = strings.TrimSpace(v)
-					depth--
-				}
-			case "href":
-				if inIconStyle && inIcon {
-					var v string
-					if err := dec.DecodeElement(&v, &t); err != nil {
-						return st, err
-					}
-					st.Href = strings.TrimSpace(v)
-					depth--
-				}
+		if s.IconStyle.Icon != nil && strings.TrimSpace(s.IconStyle.Icon.Href) != "" {
+			ois.Icon = &outIcon{Href: strings.TrimSpace(s.IconStyle.Icon.Href)}
+		}
+		if s.IconStyle.HotSpot != nil {
+			ois.HotSpot = &outHotSpot{
+				X:      s.IconStyle.HotSpot.X,
+				Y:      s.IconStyle.HotSpot.Y,
+				XUnits: s.IconStyle.HotSpot.XUnits,
+				YUnits: s.IconStyle.HotSpot.YUnits,
 			}
-		case xml.EndElement:
-			switch t.Name.Local {
-			case "Icon":
-				inIcon = false
-			case "IconStyle":
-				inIconStyle = false
-			}
-			depth--
+		}
+		res.IconStyle = ois
+	}
+	if s.LabelStyle != nil {
+		res.LabelStyle = &outLabelStyle{
+			Color:     s.LabelStyle.Color,
+			ColorMode: s.LabelStyle.ColorMode,
+			Scale:     s.LabelStyle.Scale,
 		}
 	}
-	return st, nil
+	if s.BalloonStyle != nil {
+		res.BalloonStyle = &outBalloonStyle{
+			BgColor:   s.BalloonStyle.BgColor,
+			TextColor: s.BalloonStyle.TextColor,
+			Text:      s.BalloonStyle.Text,
+		}
+	}
+	return res
 }
 
-func decodeStyleMap(dec *xml.Decoder) (stylePair, error) {
-	var pair stylePair
-	depth := 1
-	var currentKey string
-
-	for depth > 0 {
-		tok, err := dec.Token()
-		if err != nil {
-			return pair, err
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			depth++
-			switch t.Name.Local {
-			case "key":
-				var v string
-				if err := dec.DecodeElement(&v, &t); err != nil {
-					return pair, err
-				}
-				currentKey = strings.TrimSpace(v)
-				depth--
-			case "styleUrl":
-				var v string
-				if err := dec.DecodeElement(&v, &t); err != nil {
-					return pair, err
-				}
-				v = strings.TrimSpace(v)
-				if currentKey == "normal" {
-					pair.normal = v
-				} else if currentKey == "highlight" {
-					pair.highlight = v
-				}
-				depth--
-			}
-		case xml.EndElement:
-			if t.Name.Local == "Pair" {
-				currentKey = ""
-			}
-			depth--
-		}
+// appendMapLink appends a clickable link back to the originating Google My Map.
+// The visible link text is the URL itself so it remains clickable both in
+// viewers that render HTML <a> tags and in Google My Maps, which auto-linkifies
+// plain https:// URLs even if it strips anchor markup during KML import.
+func appendMapLink(existing, mapName, mapLinkURL string) string {
+	escURL := html.EscapeString(strings.TrimSpace(mapLinkURL))
+	var linkBlock string
+	if name := strings.TrimSpace(mapName); name != "" {
+		linkBlock = fmt.Sprintf("Map: %s<br><a href=\"%s\">%s</a>", html.EscapeString(name), escURL, escURL)
+	} else {
+		linkBlock = fmt.Sprintf("<a href=\"%s\">%s</a>", escURL, escURL)
 	}
-	return pair, nil
+
+	existing = strings.TrimSpace(existing)
+	if existing == "" {
+		return linkBlock
+	}
+	return existing + "<br><br>" + linkBlock
 }
 
-func decodePlacemark(dec *xml.Decoder) (parsedPlacemark, error) {
-	var pm parsedPlacemark
-	depth := 1
-	inPoint := false
-
-	for depth > 0 {
-		tok, err := dec.Token()
-		if err != nil {
-			return pm, err
-		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			depth++
-			switch t.Name.Local {
-			case "name":
-				if depth == 2 {
-					var v string
-					if err := dec.DecodeElement(&v, &t); err != nil {
-						return pm, err
-					}
-					pm.Name = v
-					depth--
-				}
-			case "description":
-				if depth == 2 {
-					var v string
-					if err := dec.DecodeElement(&v, &t); err != nil {
-						return pm, err
-					}
-					pm.Description = v
-					depth--
-				}
-			case "styleUrl":
-				if depth == 2 {
-					var v string
-					if err := dec.DecodeElement(&v, &t); err != nil {
-						return pm, err
-					}
-					pm.StyleURL = strings.TrimSpace(v)
-					depth--
-				}
-			case "Style":
-				if depth == 2 {
-					st, err := decodeStyle(dec)
-					if err != nil {
-						return pm, err
-					}
-					pm.InlineStyle = &st
-					depth--
-				}
-			case "Point":
-				if depth == 2 {
-					inPoint = true
-				}
-			case "coordinates":
-				if inPoint {
-					var v string
-					if err := dec.DecodeElement(&v, &t); err != nil {
-						return pm, err
-					}
-					if pm.Coordinates == "" {
-						pm.Coordinates = v
-					}
-					depth--
-				}
-			case "LineString", "Polygon", "LinearRing", "MultiGeometry":
-				if err := dec.Skip(); err != nil {
-					return pm, err
-				}
-				depth--
-			}
-		case xml.EndElement:
-			if t.Name.Local == "Point" {
-				inPoint = false
-			}
-			depth--
-		}
-	}
-
-	return pm, nil
+func escapeCDATA(s string) string {
+	return strings.ReplaceAll(s, "]]>", "]]]]><![CDATA[>")
 }
 
-func attrValue(attrs []xml.Attr, name string) string {
-	for _, a := range attrs {
-		if a.Name.Local == name {
-			return strings.TrimSpace(a.Value)
-		}
+func writeKML(path string, k outKML) error {
+	var buf bytes.Buffer
+	buf.WriteString(xml.Header)
+	encoded, err := xml.MarshalIndent(k, "", "  ")
+	if err != nil {
+		return err
 	}
-	return ""
-}
-
-func formatPlacemarkName(prefix, name, sep string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return prefix
-	}
-	return prefix + sep + name
+	buf.Write(encoded)
+	buf.WriteByte('\n')
+	return os.WriteFile(path, buf.Bytes(), 0644)
 }
