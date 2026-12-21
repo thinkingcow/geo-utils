@@ -43,6 +43,8 @@ Google Mymaps native format is "KML", although OSMAND (and all of my other navig
 This utility combines one or more GPX files, generated with `extract-gpx`, into a KML file suitable for uploading directly to MyMaps.
 ### kmledit
 Once a kml file is uploaded to MyMaps (or downloaded from it), `kmledit` allows selected tracks to be deleted from or added to the kml file, with all of the track statistics recomputed properly.  This is useful to add a new track to an existing "mymap" KML file without recreating it from scratch, or removing a track from the MyMaps KML file that snuck into the map in error (e.g. a bike ride by a landmark when only hikes are desired).
+### waypoint-summary
+This creates a KML file summarizing the waypoints in `kml` files downloaded from Googe Mymaps.
 ## Workflow
 1)  Use `examine-osf` to examine the "osf" backup files from OSMAND.  As they are zip files containing tracks, all
 of the relevant "osf" files should be unzipped into a common directory
@@ -60,5 +62,7 @@ I generate a separate consolidated "gpx" file for all trailheads of a given park
 7) Download a "KML file from an existing MyMap, typically just the map layer that needs updating, 
    Update the downloaded layer "kml" file with a new track using `kmledit', then
    replace the exising MyMaps layer with the new one.
+8) Generate a maps "table of contents" by downloading all of the MyMaps as kml, and running
+   `waypoint-summary *.kml`, and uploading the resultant `waypoint.kml` file as the table-of-contents map
 ## TODO
 * Augment `extract-gpx` to sort the tracks other than by distance.
