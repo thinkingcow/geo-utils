@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
 	"flag"
@@ -12,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,6 +25,25 @@ type MapEntry struct {
 	URL         string `json:"url"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
+}
+
+// waypointLogRow holds one CSV summary row for -log.
+type waypointLogRow struct {
+	MapID             string
+	Longitude         string
+	Latitude          string
+	DocumentName      string
+	WaypointName      string
+	NumTracks         int
+	EarliestTrackDate string
+	LatestTrackDate   string
+}
+
+type trackStats struct {
+	Count    int
+	Earliest time.Time
+	Latest   time.Time
+	HasDates bool
 }
 
 // --- Input KML structures ---
@@ -51,11 +73,28 @@ type inPlacemark struct {
 	StyleURL      string           `xml:"styleUrl"`
 	Style         *inStyle         `xml:"Style"`
 	Point         *inPoint         `xml:"Point"`
+	LineString    *inLineString    `xml:"LineString"`
 	MultiGeometry *inMultiGeometry `xml:"MultiGeometry"`
+	TimeSpan      *inTimeSpan      `xml:"TimeSpan"`
+	TimeStamp     *inTimeStamp     `xml:"TimeStamp"`
+}
+
+type inLineString struct {
+	Coordinates string `xml:"coordinates"`
 }
 
 type inMultiGeometry struct {
-	Points []inPoint `xml:"Point"`
+	Points      []inPoint      `xml:"Point"`
+	LineStrings []inLineString `xml:"LineString"`
+}
+
+type inTimeSpan struct {
+	Begin string `xml:"begin"`
+	End   string `xml:"end"`
+}
+
+type inTimeStamp struct {
+	When string `xml:"when"`
 }
 
 type inPoint struct {
@@ -195,9 +234,33 @@ type outPair struct {
 
 const defaultLinkTemplate = "https://www.google.com/maps/d/viewer?mid=<mid>"
 
+var (
+	reISODate     = regexp.MustCompile(`\b(19\d{2}|20\d{2})-(\d{2})-(\d{2})\b`)
+	reSlashDate   = regexp.MustCompile(`\b(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})\b`)
+	reCompactMon  = regexp.MustCompile(`(?i)\b(\d{1,2})(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(\d{2}|\d{4})\b`)
+	reMonthDayYr  = regexp.MustCompile(`(?i)\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2}),?\s+(19\d{2}|20\d{2}|\d{2})\b`)
+	reDayMonthYr  = regexp.MustCompile(`(?i)\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?,?\s+(19\d{2}|20\d{2}|\d{2})\b`)
+	reCompactYMD  = regexp.MustCompile(`\b(19\d{2}|20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\b`)
+	monthNameNums = map[string]time.Month{
+		"jan": time.January, "january": time.January,
+		"feb": time.February, "february": time.February,
+		"mar": time.March, "march": time.March,
+		"apr": time.April, "april": time.April,
+		"may": time.May,
+		"jun": time.June, "june": time.June,
+		"jul": time.July, "july": time.July,
+		"aug": time.August, "august": time.August,
+		"sep": time.September, "sept": time.September, "september": time.September,
+		"oct": time.October, "october": time.October,
+		"nov": time.November, "november": time.November,
+		"dec": time.December, "december": time.December,
+	}
+)
+
 func main() {
 	inPath := flag.String("in", "", "Path to input JSON file containing Google My Maps URLs (can also be passed as the first positional argument)")
 	outPath := flag.String("out", "combined.kml", "Path to output KML file")
+	logPath := flag.String("log", "", "Optional path to write a CSV summary of all waypoints")
 	timeout := flag.Duration("timeout", 30*time.Second, "HTTP request timeout per map")
 	docName := flag.String("name", "Combined Google My Maps Placemarks", "Name for the output KML Document")
 	sep := flag.String("sep", " - ", "Separator between document name and placemark name")
@@ -209,7 +272,7 @@ func main() {
 		inputFile = flag.Arg(0)
 	}
 	if inputFile == "" {
-		fmt.Fprintf(os.Stderr, "Usage: %s [-in input.json] [-out combined.kml] [-timeout 30s] [-name \"Layer Name\"] [-sep \" - \"] [-link-template %q] [input.json]\n", os.Args[0], defaultLinkTemplate)
+		fmt.Fprintf(os.Stderr, "Usage: %s [-in input.json] [-out combined.kml] [-log summary.csv] [-timeout 30s] [-name \"Layer Name\"] [-sep \" - \"] [-link-template %q] [input.json]\n", os.Args[0], defaultLinkTemplate)
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -232,6 +295,7 @@ func main() {
 		},
 	}
 
+	var logRows []waypointLogRow
 	downloadedMaps := 0
 
 	for i, entry := range entries {
@@ -271,7 +335,7 @@ func main() {
 		}
 
 		prefix := fmt.Sprintf("m%d_", i)
-		styles, styleMaps, placemarks := processMap(doc.Document, entry.Name, mapLinkURL, prefix, *sep)
+		styles, styleMaps, placemarks, rows := processMap(doc.Document, mid, entry.Name, mapLinkURL, prefix, *sep)
 		if len(placemarks) == 0 {
 			log.Printf("  WARNING: %q contained no point placemarks", label)
 			continue
@@ -280,6 +344,7 @@ func main() {
 		out.Document.Styles = append(out.Document.Styles, styles...)
 		out.Document.StyleMaps = append(out.Document.StyleMaps, styleMaps...)
 		out.Document.Placemarks = append(out.Document.Placemarks, placemarks...)
+		logRows = append(logRows, rows...)
 
 		downloadedMaps++
 		log.Printf("  kept %d placemark(s)", len(placemarks))
@@ -294,6 +359,13 @@ func main() {
 	}
 
 	log.Printf("wrote %d placemark(s) from %d map(s) into a single layer in %s", len(out.Document.Placemarks), downloadedMaps, *outPath)
+
+	if strings.TrimSpace(*logPath) != "" {
+		if err := writeCSVLog(*logPath, logRows); err != nil {
+			log.Fatalf("failed to write CSV log %s: %v", *logPath, err)
+		}
+		log.Printf("wrote %d waypoint summary row(s) to %s", len(logRows), *logPath)
+	}
 }
 
 // loadEntries accepts either:
@@ -377,12 +449,19 @@ func fetchKML(client *http.Client, kmlURL string) ([]byte, error) {
 	return body, nil
 }
 
+// scopedPlacemark pairs a placemark with the track stats of its enclosing folder
+// (falling back to document-level stats when the folder has no tracks).
+type scopedPlacemark struct {
+	pm    inPlacemark
+	stats trackStats
+}
+
 // processMap collects all Point placemarks (recursively across folders),
 // strips LineString elements, prefixes each placemark name with the document
-// name using sep, appends the originating map link to each description, and
+// name using sep, appends the originating map link to each description,
 // namespaces only the referenced Style and StyleMap IDs so icon colors and
-// symbols never collide across merged maps.
-func processMap(doc inDocument, mapName, mapLinkURL, prefix, sep string) ([]outStyle, []outStyleMap, []outPlacemark) {
+// symbols never collide across merged maps, and builds CSV summary rows.
+func processMap(doc inDocument, mid, mapName, mapLinkURL, prefix, sep string) ([]outStyle, []outStyleMap, []outPlacemark, []waypointLogRow) {
 	styleByID := make(map[string]inStyle, len(doc.Styles))
 	for _, s := range doc.Styles {
 		if s.ID != "" {
@@ -396,17 +475,23 @@ func processMap(doc inDocument, mapName, mapLinkURL, prefix, sep string) ([]outS
 		}
 	}
 
-	var allPlacemarks []inPlacemark
-	allPlacemarks = append(allPlacemarks, doc.Placemarks...)
+	docStats := computeDocumentTrackStats(doc)
+
+	var allPlacemarks []scopedPlacemark
+	for _, pm := range doc.Placemarks {
+		allPlacemarks = append(allPlacemarks, scopedPlacemark{pm: pm, stats: docStats})
+	}
 	for _, f := range doc.Folders {
-		collectPlacemarks(f, &allPlacemarks)
+		collectScopedPlacemarks(f, docStats, &allPlacemarks)
 	}
 
 	usedStyleIDs := make(map[string]bool)
 	usedStyleMapIDs := make(map[string]bool)
 
 	var outPlacemarks []outPlacemark
-	for _, pm := range allPlacemarks {
+	var logRows []waypointLogRow
+	for _, sp := range allPlacemarks {
+		pm := sp.pm
 		points := extractPoints(pm)
 		if len(points) == 0 {
 			// Elide LineString-only (and any other non-Point) placemarks.
@@ -436,20 +521,39 @@ func processMap(doc inDocument, mapName, mapLinkURL, prefix, sep string) ([]outS
 			inlineStyle = &converted
 		}
 
-		name := formatPlacemarkName(mapName, pm.Name, sep)
+		origName := strings.TrimSpace(pm.Name)
+		name := formatPlacemarkName(mapName, origName, sep)
 		desc := appendMapLink(pm.Description, mapName, mapLinkURL)
+
+		earliestStr := ""
+		latestStr := ""
+		if sp.stats.HasDates {
+			earliestStr = formatShortDate(sp.stats.Earliest)
+			latestStr = formatShortDate(sp.stats.Latest)
+		}
 
 		for _, pt := range points {
 			coords := strings.TrimSpace(pt.Coordinates)
 			if coords == "" {
 				continue
 			}
+			lon, lat := parseLonLat(coords)
 			outPlacemarks = append(outPlacemarks, outPlacemark{
 				Name:        name,
 				Description: &cdata{Value: escapeCDATA(desc)},
 				StyleURL:    newStyleURL,
 				Style:       inlineStyle,
 				Point:       &outPoint{Coordinates: coords},
+			})
+			logRows = append(logRows, waypointLogRow{
+				MapID:             mid,
+				Longitude:         lon,
+				Latitude:          lat,
+				DocumentName:      strings.TrimSpace(mapName),
+				WaypointName:      origName,
+				NumTracks:         sp.stats.Count,
+				EarliestTrackDate: earliestStr,
+				LatestTrackDate:   latestStr,
 			})
 		}
 	}
@@ -489,7 +593,216 @@ func processMap(doc inDocument, mapName, mapLinkURL, prefix, sep string) ([]outS
 		outStyles = append(outStyles, convertStyle(s, prefix+s.ID))
 	}
 
-	return outStyles, outStyleMaps, outPlacemarks
+	return outStyles, outStyleMaps, outPlacemarks, logRows
+}
+
+func collectScopedPlacemarks(folder inFolder, fallback trackStats, dst *[]scopedPlacemark) {
+	stats := computeFolderTrackStats(folder)
+	if stats.Count == 0 {
+		stats = fallback
+	}
+	for _, pm := range folder.Placemarks {
+		*dst = append(*dst, scopedPlacemark{pm: pm, stats: stats})
+	}
+	for _, sub := range folder.Folders {
+		collectScopedPlacemarks(sub, stats, dst)
+	}
+}
+
+func computeDocumentTrackStats(doc inDocument) trackStats {
+	var stats trackStats
+	for _, pm := range doc.Placemarks {
+		stats.addPlacemark(pm)
+	}
+	for _, f := range doc.Folders {
+		stats.merge(computeFolderTrackStats(f))
+	}
+	return stats
+}
+
+func computeFolderTrackStats(folder inFolder) trackStats {
+	var stats trackStats
+	for _, pm := range folder.Placemarks {
+		stats.addPlacemark(pm)
+	}
+	for _, sub := range folder.Folders {
+		stats.merge(computeFolderTrackStats(sub))
+	}
+	return stats
+}
+
+func (ts *trackStats) addPlacemark(pm inPlacemark) {
+	n := countLineStrings(pm)
+	if n == 0 {
+		return
+	}
+	ts.Count += n
+	if t, ok := extractTrackStartDate(pm); ok {
+		if !ts.HasDates {
+			ts.Earliest = t
+			ts.Latest = t
+			ts.HasDates = true
+		} else {
+			if t.Before(ts.Earliest) {
+				ts.Earliest = t
+			}
+			if t.After(ts.Latest) {
+				ts.Latest = t
+			}
+		}
+	}
+}
+
+func (ts *trackStats) merge(other trackStats) {
+	ts.Count += other.Count
+	if !other.HasDates {
+		return
+	}
+	if !ts.HasDates {
+		ts.Earliest = other.Earliest
+		ts.Latest = other.Latest
+		ts.HasDates = true
+		return
+	}
+	if other.Earliest.Before(ts.Earliest) {
+		ts.Earliest = other.Earliest
+	}
+	if other.Latest.After(ts.Latest) {
+		ts.Latest = other.Latest
+	}
+}
+
+func countLineStrings(pm inPlacemark) int {
+	if pm.LineString != nil {
+		return 1
+	}
+	if pm.MultiGeometry != nil {
+		return len(pm.MultiGeometry.LineStrings)
+	}
+	return 0
+}
+
+// extractTrackStartDate checks KML TimeSpan/TimeStamp first, then falls back
+// to parsing common date formats from the track placemark's name or description.
+func extractTrackStartDate(pm inPlacemark) (time.Time, bool) {
+	if pm.TimeSpan != nil {
+		if t, ok := parseKMLTime(pm.TimeSpan.Begin); ok {
+			return t, true
+		}
+	}
+	if pm.TimeStamp != nil {
+		if t, ok := parseKMLTime(pm.TimeStamp.When); ok {
+			return t, true
+		}
+	}
+	if t, ok := findDateInText(pm.Name); ok {
+		return t, true
+	}
+	if t, ok := findDateInText(pm.Description); ok {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func parseKMLTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func findDateInText(s string) (time.Time, bool) {
+	if s == "" {
+		return time.Time{}, false
+	}
+
+	if m := reISODate.FindStringSubmatch(s); m != nil {
+		return makeValidDate(m[1], m[2], m[3])
+	}
+	if m := reCompactMon.FindStringSubmatch(s); m != nil {
+		mon, ok := monthNameNums[strings.ToLower(m[2])]
+		if ok {
+			return makeValidDateFromMonth(m[3], mon, m[1])
+		}
+	}
+	if m := reMonthDayYr.FindStringSubmatch(s); m != nil {
+		mon, ok := monthNameNums[strings.ToLower(m[1])]
+		if ok {
+			return makeValidDateFromMonth(m[3], mon, m[2])
+		}
+	}
+	if m := reDayMonthYr.FindStringSubmatch(s); m != nil {
+		mon, ok := monthNameNums[strings.ToLower(m[2])]
+		if ok {
+			return makeValidDateFromMonth(m[3], mon, m[1])
+		}
+	}
+	if m := reSlashDate.FindStringSubmatch(s); m != nil {
+		return makeValidDate(m[3], m[1], m[2])
+	}
+	if m := reCompactYMD.FindStringSubmatch(s); m != nil {
+		return makeValidDate(m[1], m[2], m[3])
+	}
+
+	return time.Time{}, false
+}
+
+func makeValidDate(yearStr, monthStr, dayStr string) (time.Time, bool) {
+	m, err := strconv.Atoi(monthStr)
+	if err != nil || m < 1 || m > 12 {
+		return time.Time{}, false
+	}
+	return makeValidDateFromMonth(yearStr, time.Month(m), dayStr)
+}
+
+func makeValidDateFromMonth(yearStr string, month time.Month, dayStr string) (time.Time, bool) {
+	y, err := strconv.Atoi(yearStr)
+	if err != nil {
+		return time.Time{}, false
+	}
+	if len(yearStr) == 2 {
+		if y >= 70 {
+			y += 1900
+		} else {
+			y += 2000
+		}
+	}
+	d, err := strconv.Atoi(dayStr)
+	if err != nil || d < 1 || d > 31 {
+		return time.Time{}, false
+	}
+	t := time.Date(y, month, d, 0, 0, 0, 0, time.UTC)
+	if t.Year() != y || t.Month() != month || t.Day() != d {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// formatShortDate formats a date in DDMMMYY uppercase form (e.g., 12DEC25).
+func formatShortDate(t time.Time) string {
+	return strings.ToUpper(t.Format("02Jan06"))
+}
+
+// parseLonLat extracts longitude and latitude from a KML coordinates string
+// of the form "lon,lat[,alt]".
+func parseLonLat(coords string) (string, string) {
+	parts := strings.Split(coords, ",")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 }
 
 func formatPlacemarkName(docName, pmName, sep string) string {
@@ -502,13 +815,6 @@ func formatPlacemarkName(docName, pmName, sep string) string {
 		return docName
 	default:
 		return docName + sep + pmName
-	}
-}
-
-func collectPlacemarks(folder inFolder, dst *[]inPlacemark) {
-	*dst = append(*dst, folder.Placemarks...)
-	for _, sub := range folder.Folders {
-		collectPlacemarks(sub, dst)
 	}
 }
 
@@ -597,4 +903,44 @@ func writeKML(path string, k outKML) error {
 	buf.Write(encoded)
 	buf.WriteByte('\n')
 	return os.WriteFile(path, buf.Bytes(), 0644)
+}
+
+func writeCSVLog(path string, rows []waypointLogRow) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	w := csv.NewWriter(f)
+	header := []string{
+		"map_id",
+		"longitude",
+		"latitude",
+		"document_name",
+		"waypoint_name",
+		"num_tracks",
+		"earliest_track_date",
+		"latest_track_date",
+	}
+	if err := w.Write(header); err != nil {
+		return err
+	}
+	for _, r := range rows {
+		rec := []string{
+			r.MapID,
+			r.Longitude,
+			r.Latitude,
+			r.DocumentName,
+			r.WaypointName,
+			strconv.Itoa(r.NumTracks),
+			r.EarliestTrackDate,
+			r.LatestTrackDate,
+		}
+		if err := w.Write(rec); err != nil {
+			return err
+		}
+	}
+	w.Flush()
+	return w.Error()
 }

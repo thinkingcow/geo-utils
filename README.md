@@ -44,7 +44,8 @@ This utility combines one or more GPX files, generated with `extract-gpx`, into 
 ### kmledit
 Once a kml file is uploaded to MyMaps (or downloaded from it), `kmledit` allows selected tracks to be deleted from or added to the kml file, with all of the track statistics recomputed properly.  This is useful to add a new track to an existing "mymap" KML file without recreating it from scratch, or removing a track from the MyMaps KML file that snuck into the map in error (e.g. a bike ride by a landmark when only hikes are desired).
 ### waypoint-summary
-This creates a KML file summarizing the waypoints in `kml` files downloaded from Googe Mymaps.
+This creates a KML file summarizing the waypoints for all of the uploaded Google Mymaps.  The input is a json file containing an
+array of map entries, with the "url" key containing the map id (mid parameter).  The kml of the maps are downloaded, the placemarks extracked, and a link back to the map added to each waypoint description.
 ## Workflow
 1)  Use `examine-osf` to examine the "osf" backup files from OSMAND.  As they are zip files containing tracks, all
 of the relevant "osf" files should be unzipped into a common directory
@@ -62,7 +63,15 @@ I generate a separate consolidated "gpx" file for all trailheads of a given park
 7) Download a "KML file from an existing MyMap, typically just the map layer that needs updating, 
    Update the downloaded layer "kml" file with a new track using `kmledit', then
    replace the exising MyMaps layer with the new one.
-8) Generate a maps "table of contents" by downloading all of the MyMaps as kml, and running
-   `waypoint-summary *.kml`, and uploading the resultant `waypoint.kml` file as the table-of-contents map
+8) Generate a maps "table of contents" by providing a JSON file with all of the Google MyMaps, and running
+   `waypoint-summary maps.json`, and uploading the resultant `combined.kml` file as the table-of-contents map.
+   This optionally generates a CSV file summarizing the data, which can be useful for reconstructing the
+   maps from the origtinal GPX tracks.
 ## TODO
+* There isn't an easy way to update the maps with new tracks.  Since MyMaps doesn't retain any timestamps when tracks
+  are uploaded, it isn't possible to recalculate any time based summary information when adding a new track.   Although
+  `kmledit` will modify a map layer to add a new GPX track, but without accurate timing info. The "-log" option to 
+  `waypoint-summary` can be used to retrieve much of the information required to rerun the `extract-gpx` and `gpx2kml`
+  from the original GPX data, but significant manual effort is still required.
 * Augment `extract-gpx` to sort the tracks other than by distance.
+  
