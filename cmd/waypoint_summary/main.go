@@ -10,6 +10,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,10 +41,14 @@ type waypointLogRow struct {
 }
 
 type trackStats struct {
-	Count    int
-	Earliest time.Time
-	Latest   time.Time
-	HasDates bool
+	Count         int
+	DistanceMiles float64
+	ElevGainFeet  float64
+	ElevLossFeet  float64
+	HasElevation  bool
+	Earliest      time.Time
+	Latest        time.Time
+	HasDates      bool
 }
 
 // --- Input KML structures ---
@@ -232,7 +237,11 @@ type outPair struct {
 	StyleURL string `xml:"styleUrl"`
 }
 
-const defaultLinkTemplate = "https://www.google.com/maps/d/viewer?mid=<mid>"
+const (
+	defaultLinkTemplate = "https://www.google.com/maps/d/viewer?mid=<mid>"
+	earthRadiusMiles    = 3958.7613
+	metersToFeet        = 3.280839895013123
+)
 
 var (
 	reISODate     = regexp.MustCompile(`\b(19\d{2}|20\d{2})-(\d{2})-(\d{2})\b`)
@@ -261,6 +270,7 @@ func main() {
 	inPath := flag.String("in", "", "Path to input JSON file containing Google My Maps URLs (can also be passed as the first positional argument)")
 	outPath := flag.String("out", "combined.kml", "Path to output KML file")
 	logPath := flag.String("log", "", "Optional path to write a CSV summary of all waypoints")
+	summary := flag.Bool("summary", false, "Output total tracks, distance (mi), elevation gain/loss (ft), and earliest/latest start dates")
 	timeout := flag.Duration("timeout", 30*time.Second, "HTTP request timeout per map")
 	docName := flag.String("name", "Combined Google My Maps Placemarks", "Name for the output KML Document")
 	sep := flag.String("sep", " - ", "Separator between document name and placemark name")
@@ -272,7 +282,7 @@ func main() {
 		inputFile = flag.Arg(0)
 	}
 	if inputFile == "" {
-		fmt.Fprintf(os.Stderr, "Usage: %s [-in input.json] [-out combined.kml] [-log summary.csv] [-timeout 30s] [-name \"Layer Name\"] [-sep \" - \"] [-link-template %q] [input.json]\n", os.Args[0], defaultLinkTemplate)
+		fmt.Fprintf(os.Stderr, "Usage: %s [-in input.json] [-out combined.kml] [-log summary.csv] [-summary] [-timeout 30s] [-name \"Layer Name\"] [-sep \" - \"] [-link-template %q] [input.json]\n", os.Args[0], defaultLinkTemplate)
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
@@ -296,6 +306,7 @@ func main() {
 	}
 
 	var logRows []waypointLogRow
+	var totalStats trackStats
 	downloadedMaps := 0
 
 	for i, entry := range entries {
@@ -335,7 +346,8 @@ func main() {
 		}
 
 		prefix := fmt.Sprintf("m%d_", i)
-		styles, styleMaps, placemarks, rows := processMap(doc.Document, mid, entry.Name, mapLinkURL, prefix, *sep)
+		styles, styleMaps, placemarks, rows, docStats := processMap(doc.Document, mid, entry.Name, mapLinkURL, prefix, *sep)
+		totalStats.merge(docStats)
 		if len(placemarks) == 0 {
 			log.Printf("  WARNING: %q contained no point placemarks", label)
 			continue
@@ -351,6 +363,9 @@ func main() {
 	}
 
 	if downloadedMaps == 0 {
+		if *summary && totalStats.Count > 0 {
+			printSummary(os.Stdout, totalStats)
+		}
 		log.Fatal("no maps produced any placemarks; output file not written")
 	}
 
@@ -365,6 +380,10 @@ func main() {
 			log.Fatalf("failed to write CSV log %s: %v", *logPath, err)
 		}
 		log.Printf("wrote %d waypoint summary row(s) to %s", len(logRows), *logPath)
+	}
+
+	if *summary {
+		printSummary(os.Stdout, totalStats)
 	}
 }
 
@@ -460,8 +479,9 @@ type scopedPlacemark struct {
 // strips LineString elements, prefixes each placemark name with the document
 // name using sep, appends the originating map link to each description,
 // namespaces only the referenced Style and StyleMap IDs so icon colors and
-// symbols never collide across merged maps, and builds CSV summary rows.
-func processMap(doc inDocument, mid, mapName, mapLinkURL, prefix, sep string) ([]outStyle, []outStyleMap, []outPlacemark, []waypointLogRow) {
+// symbols never collide across merged maps, builds CSV summary rows, and
+// returns the document's aggregate track stats.
+func processMap(doc inDocument, mid, mapName, mapLinkURL, prefix, sep string) ([]outStyle, []outStyleMap, []outPlacemark, []waypointLogRow, trackStats) {
 	styleByID := make(map[string]inStyle, len(doc.Styles))
 	for _, s := range doc.Styles {
 		if s.ID != "" {
@@ -593,7 +613,7 @@ func processMap(doc inDocument, mid, mapName, mapLinkURL, prefix, sep string) ([
 		outStyles = append(outStyles, convertStyle(s, prefix+s.ID))
 	}
 
-	return outStyles, outStyleMaps, outPlacemarks, logRows
+	return outStyles, outStyleMaps, outPlacemarks, logRows, docStats
 }
 
 func collectScopedPlacemarks(folder inFolder, fallback trackStats, dst *[]scopedPlacemark) {
@@ -632,11 +652,20 @@ func computeFolderTrackStats(folder inFolder) trackStats {
 }
 
 func (ts *trackStats) addPlacemark(pm inPlacemark) {
-	n := countLineStrings(pm)
-	if n == 0 {
+	lines := extractLineStrings(pm)
+	if len(lines) == 0 {
 		return
 	}
-	ts.Count += n
+	ts.Count += len(lines)
+	for _, ls := range lines {
+		distMiles, gainFeet, lossFeet, hasElev := computeLineStringMetrics(ls.Coordinates)
+		ts.DistanceMiles += distMiles
+		if hasElev {
+			ts.ElevGainFeet += gainFeet
+			ts.ElevLossFeet += lossFeet
+			ts.HasElevation = true
+		}
+	}
 	if t, ok := extractTrackStartDate(pm); ok {
 		if !ts.HasDates {
 			ts.Earliest = t
@@ -655,6 +684,12 @@ func (ts *trackStats) addPlacemark(pm inPlacemark) {
 
 func (ts *trackStats) merge(other trackStats) {
 	ts.Count += other.Count
+	ts.DistanceMiles += other.DistanceMiles
+	ts.ElevGainFeet += other.ElevGainFeet
+	ts.ElevLossFeet += other.ElevLossFeet
+	if other.HasElevation {
+		ts.HasElevation = true
+	}
 	if !other.HasDates {
 		return
 	}
@@ -672,14 +707,107 @@ func (ts *trackStats) merge(other trackStats) {
 	}
 }
 
-func countLineStrings(pm inPlacemark) int {
+func extractLineStrings(pm inPlacemark) []inLineString {
 	if pm.LineString != nil {
-		return 1
+		return []inLineString{*pm.LineString}
 	}
-	if pm.MultiGeometry != nil {
-		return len(pm.MultiGeometry.LineStrings)
+	if pm.MultiGeometry != nil && len(pm.MultiGeometry.LineStrings) > 0 {
+		return pm.MultiGeometry.LineStrings
 	}
-	return 0
+	return nil
+}
+
+// computeLineStringMetrics calculates total distance (in miles) using the
+// Haversine formula and cumulative elevation gain/loss (in feet) from KML
+// coordinates of the form "lon,lat[,alt]".
+func computeLineStringMetrics(coordStr string) (distMiles, gainFeet, lossFeet float64, hasElev bool) {
+	tokens := strings.Fields(coordStr)
+	var hasPrev, prevHasAlt bool
+	var prevLat, prevLon, prevAlt float64
+
+	for _, tok := range tokens {
+		parts := strings.Split(tok, ",")
+		if len(parts) < 2 {
+			continue
+		}
+		lon, errLon := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+		lat, errLat := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		if errLon != nil || errLat != nil {
+			continue
+		}
+
+		var alt float64
+		var gotAlt bool
+		if len(parts) >= 3 {
+			if a, err := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64); err == nil {
+				alt = a
+				gotAlt = true
+			}
+		}
+
+		if hasPrev {
+			distMiles += haversineMiles(prevLat, prevLon, lat, lon)
+			if prevHasAlt && gotAlt {
+				hasElev = true
+				delta := alt - prevAlt
+				if delta > 0 {
+					gainFeet += delta * metersToFeet
+				} else if delta < 0 {
+					lossFeet += -delta * metersToFeet
+				}
+			}
+		}
+
+		prevLat = lat
+		prevLon = lon
+		prevAlt = alt
+		prevHasAlt = gotAlt
+		hasPrev = true
+	}
+
+	return distMiles, gainFeet, lossFeet, hasElev
+}
+
+func haversineMiles(lat1, lon1, lat2, lon2 float64) float64 {
+	const degToRad = math.Pi / 180.0
+	dLat := (lat2 - lat1) * degToRad
+	dLon := (lon2 - lon1) * degToRad
+	lat1Rad := lat1 * degToRad
+	lat2Rad := lat2 * degToRad
+
+	sinDLat := math.Sin(dLat / 2)
+	sinDLon := math.Sin(dLon / 2)
+	a := sinDLat*sinDLat + math.Cos(lat1Rad)*math.Cos(lat2Rad)*sinDLon*sinDLon
+	if a > 1 {
+		a = 1
+	} else if a < 0 {
+		a = 0
+	}
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+	return earthRadiusMiles * c
+}
+
+func printSummary(w io.Writer, stats trackStats) {
+	earliest := "N/A"
+	latest := "N/A"
+	if stats.HasDates {
+		earliest = formatShortDate(stats.Earliest)
+		latest = formatShortDate(stats.Latest)
+	}
+
+	gainStr := "N/A"
+	lossStr := "N/A"
+	if stats.HasElevation {
+		gainStr = fmt.Sprintf("%.0f ft", stats.ElevGainFeet)
+		lossStr = fmt.Sprintf("%.0f ft", stats.ElevLossFeet)
+	}
+
+	fmt.Fprintf(w, "Summary:\n")
+	fmt.Fprintf(w, "  Tracks:              %d\n", stats.Count)
+	fmt.Fprintf(w, "  Distance:            %.1f mi\n", stats.DistanceMiles)
+	fmt.Fprintf(w, "  Elevation gain:      %s\n", gainStr)
+	fmt.Fprintf(w, "  Elevation loss:      %s\n", lossStr)
+	fmt.Fprintf(w, "  Date range:          %s - %s\n", earliest, latest)
 }
 
 // extractTrackStartDate checks KML TimeSpan/TimeStamp first, then falls back
